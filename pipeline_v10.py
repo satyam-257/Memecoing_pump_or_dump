@@ -342,42 +342,31 @@ def score(d,day,seed=2026):
 
 def decide(out):
     """
-    Relative Z-Score Selection Engine v11 (regime-adaptive):
+    Relative Z-Score Selection Engine v11 (regime-adaptive + dual-gate):
 
-    Core insight from Nov 26 analysis: Absolute EV thresholds collapse to 0 trades
-    on bearish market days when ALL EVs are negative. This engine uses RELATIVE
-    ranking so it always finds the best tokens in the cohort regardless of regime.
+    Key insight from Nov 26 forensics:
+    - Absolute EV thresholds collapse to 0 trades on bearish days (all EVs negative).
+    - DMJjage had high z_p5x=6.11 but z_ev5=0.01 (EV signal mediocre) -> dump.
+    - True winner Bb38n8 had BOTH z_ev5=2.71 AND z_p5x=6.70 -> run to 3x.
 
-    Strategy:
-    1. Compute composite z-score = z_ev5 + z_p5x (regime-relative ranking).
-    2. Apply dual filter:
-       - Composite z >= Z_COMPOSITE_MIN (relative quality gate)
-       - prob_5x absolute >= P5X_ABS_MIN (anti-dump guard)
-    3. Regime detection: If top-1 prob_5x >> top-2 prob_5x (single-winner day),
-       only take token #1. Otherwise take all qualifying tokens.
-    4. TP assignment: Upgrade to higher TP for strong z_ev5 outliers.
-
-    Fallback: If NO token passes even the relaxed gate, take only the single
-    token with the highest composite score (1-trade minimum policy).
+    Fix: Require BOTH z_ev5 >= 2.0 AND z_p5x >= 1.5 for multi-runner days.
+    This eliminates the pure-p5x false positives while preserving true runners.
     """
     ev = out[[f'ev{int(t)}' for t in LEVELS]].values
     ev3 = ev[:, 0]
     ev4 = ev[:, 1]
     ev5 = ev[:, 2]
     ev7 = ev[:, 3]
-    ev10 = ev[:, 4]
-    ev25 = ev[:, 6]
     p5x = out['prob_5x'].values if 'prob_5x' in out.columns else np.full(len(out), 0.05)
 
     # --- Relative z-scores (regime-adaptive) ---
-    mu_ev5,  std_ev5  = ev5.mean(),  max(ev5.std(),  1e-6)
-    mu_ev3,  std_ev3  = ev3.mean(),  max(ev3.std(),  1e-6)
-    mu_p5x,  std_p5x  = p5x.mean(), max(p5x.std(),  1e-6)
+    mu_ev5, std_ev5 = ev5.mean(), max(ev5.std(), 1e-6)
+    mu_ev3, std_ev3 = ev3.mean(), max(ev3.std(), 1e-6)
+    mu_p5x, std_p5x = p5x.mean(), max(p5x.std(), 1e-6)
     z_ev5 = (ev5 - mu_ev5) / std_ev5
     z_ev3 = (ev3 - mu_ev3) / std_ev3
     z_p5x = (p5x - mu_p5x) / std_p5x
-    # Composite score = equal-weight blend
-    composite = z_ev5 + z_p5x
+    composite = z_ev5 + z_p5x  # equal-weight blend
 
     # --- Regime detection ---
     sort_idx = np.argsort(composite)[::-1]
@@ -386,55 +375,45 @@ def decide(out):
     # Single-winner day: top token is 3x better than runner-up in prob_5x
     single_winner_regime = (top2_p5x < 0.04) or (top1_p5x > 3.0 * max(top2_p5x, 1e-6))
 
-    # --- Thresholds (regime-sensitive) ---
-    # Relaxed gate for single-winner days; standard for multi-runner days
-    Z_GATE    = 1.5 if not single_winner_regime else 2.0
-    P5X_FLOOR = 0.05 if not single_winner_regime else 0.08  # absolute anti-dump guard
-
     tp = np.zeros(len(out), dtype=float)
 
     if single_winner_regime:
-        # Take ONLY the best token; protect from dump diversification
+        # Take ONLY the top-composite token; protect from dump diversification
         idx = sort_idx[0]
-        if p5x[idx] >= P5X_FLOOR or composite[idx] >= Z_GATE:
-            tp[idx] = 3.0
-            # Upgrade if strong ev signals
-            if z_ev5[idx] >= 2.5 and p5x[idx] >= 0.15:
-                tp[idx] = 5.0
+        tp[idx] = 3.0
+        if z_ev5[idx] >= 2.5 and p5x[idx] >= 0.15:
+            tp[idx] = 5.0
     else:
-        # Multi-runner regime: take all tokens with composite z >= Z_GATE
-        qualified = (composite >= Z_GATE) & (p5x >= P5X_FLOOR)
+        # Multi-runner regime: require BOTH ev-utility AND breakout-prob to be outliers
+        # This vetos DMJjage-type tokens that have high p5x but mediocre EV signal
+        qualified = (z_ev5 >= 2.0) & (z_p5x >= 1.5) & (p5x >= 0.05)
+
         if not qualified.any():
-            # Relaxed fallback: top-2 by composite regardless
+            # Relaxed fallback: composite gate only
+            qualified = composite >= 3.0
+        if not qualified.any():
+            # Last resort: take top-1 by composite
             qualified[sort_idx[0]] = True
-            if len(sort_idx) > 1 and composite[sort_idx[1]] >= 1.0:
-                qualified[sort_idx[1]] = True
 
         # Base TP assignment
         tp[qualified] = 3.0
 
-        # Upgrade to tp=4 for stronger z_ev3 signals
+        # Upgrade to tp=4 for strong z_ev3 candidates
         upgrade_4 = qualified & (z_ev3 >= 2.0)
         tp[upgrade_4] = 4.0
 
-        # Upgrade to tp=5 for top-tier ev5 outliers
+        # Upgrade to tp=5 for best ev5 AND high p5x
         upgrade_5 = qualified & (z_ev5 >= 2.5) & (p5x >= 0.12)
         tp[upgrade_5] = 5.0
 
-        # Moonshot upgrades (only for tp=5 candidates with strong higher-TP EVs)
-        mu_ev7,  std_ev7  = ev[:, 3].mean(), max(ev[:, 3].std(), 1e-6)
-        z_ev7 = (ev[:, 3] - mu_ev7) / std_ev7
-        upgrade_7 = (tp == 5.0) & (z_ev7 >= 3.0) & (ev[:, 3] > ev5 + 0.40)
+        # Moonshot: tp=7 only for extreme ev7 outliers
+        mu_ev7, std_ev7 = ev7.mean(), max(ev7.std(), 1e-6)
+        z_ev7 = (ev7 - mu_ev7) / std_ev7
+        upgrade_7 = (tp == 5.0) & (z_ev7 >= 3.0) & (ev7 > ev5 + 0.40)
         tp[upgrade_7] = 7.0
 
     return tp
 
-
-"""Public workflow, self-owned MIT source. Dependencies loaded from a pinned own code input."""
-from pathlib import Path
-import json, time, hashlib
-import numpy as np
-import pandas as pd
 
 def prepare(data=None):
     data=Path(data) if data else data_path()
