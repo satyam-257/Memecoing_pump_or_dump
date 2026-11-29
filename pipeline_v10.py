@@ -4,7 +4,7 @@ Token-local snapshot aggregates and strictly past-only reputation.
 No query-day target encodings, test ranks or pretrained models.
 """
 from pathlib import Path
-import gc, json, time
+import gc, json, time, hashlib
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
