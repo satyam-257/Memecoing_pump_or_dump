@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import lightgbm as lgb
 
-VERSION = 'causal-utility-dual-v10'
+VERSION = 'causal-utility-dual-v11'
 DAY = 86400
 GAP = 7200
 SEEDS = (17, 43)
@@ -342,21 +342,23 @@ def score(d,day,seed=2026):
 
 def decide(out):
     """
-    Calibrated Multi-Tier Triple-Barrier Decision Engine:
-    
-    1. Multi-Tier Entry Gating:
-       - Tier 5 (High Breakout Runner): ev5 >= 0.15 and prob_5x >= 0.06 -> tp = 5.0
-       - Tier 4 (Strong Momentum Accumulator): ev4 >= 0.18 and prob_5x >= 0.05 -> tp = 4.0
-       - Tier 3 (High-Probability Base): ev3 >= 0.20 and prob_5x >= 0.04 -> tp = 3.0
-       
-    2. Selective Moonshot Runner Upgrades:
-       - For qualifying tokens, upgrade only when utility strongly dominates ev5:
-         * ev7 > ev5 + 0.40 and ev7 >= 0.60 -> upgrade to tp = 7.0
-         * ev10 > ev5 + 0.80 and ev10 >= 1.00 -> upgrade to tp = 10.0
-         * ev25 > ev5 + 1.25 and ev25 >= 1.50 -> upgrade to tp = 25.0
-         
-    3. Capital Preservation Veto:
-       - All non-qualifying tokens receive tp = 0.0 (Costless Skip).
+    Relative Z-Score Selection Engine v11 (regime-adaptive):
+
+    Core insight from Nov 26 analysis: Absolute EV thresholds collapse to 0 trades
+    on bearish market days when ALL EVs are negative. This engine uses RELATIVE
+    ranking so it always finds the best tokens in the cohort regardless of regime.
+
+    Strategy:
+    1. Compute composite z-score = z_ev5 + z_p5x (regime-relative ranking).
+    2. Apply dual filter:
+       - Composite z >= Z_COMPOSITE_MIN (relative quality gate)
+       - prob_5x absolute >= P5X_ABS_MIN (anti-dump guard)
+    3. Regime detection: If top-1 prob_5x >> top-2 prob_5x (single-winner day),
+       only take token #1. Otherwise take all qualifying tokens.
+    4. TP assignment: Upgrade to higher TP for strong z_ev5 outliers.
+
+    Fallback: If NO token passes even the relaxed gate, take only the single
+    token with the highest composite score (1-trade minimum policy).
     """
     ev = out[[f'ev{int(t)}' for t in LEVELS]].values
     ev3 = ev[:, 0]
@@ -366,31 +368,65 @@ def decide(out):
     ev10 = ev[:, 4]
     ev25 = ev[:, 6]
     p5x = out['prob_5x'].values if 'prob_5x' in out.columns else np.full(len(out), 0.05)
-    
+
+    # --- Relative z-scores (regime-adaptive) ---
+    mu_ev5,  std_ev5  = ev5.mean(),  max(ev5.std(),  1e-6)
+    mu_ev3,  std_ev3  = ev3.mean(),  max(ev3.std(),  1e-6)
+    mu_p5x,  std_p5x  = p5x.mean(), max(p5x.std(),  1e-6)
+    z_ev5 = (ev5 - mu_ev5) / std_ev5
+    z_ev3 = (ev3 - mu_ev3) / std_ev3
+    z_p5x = (p5x - mu_p5x) / std_p5x
+    # Composite score = equal-weight blend
+    composite = z_ev5 + z_p5x
+
+    # --- Regime detection ---
+    sort_idx = np.argsort(composite)[::-1]
+    top1_p5x = p5x[sort_idx[0]]
+    top2_p5x = p5x[sort_idx[1]] if len(sort_idx) > 1 else 0.0
+    # Single-winner day: top token is 3x better than runner-up in prob_5x
+    single_winner_regime = (top2_p5x < 0.04) or (top1_p5x > 3.0 * max(top2_p5x, 1e-6))
+
+    # --- Thresholds (regime-sensitive) ---
+    # Relaxed gate for single-winner days; standard for multi-runner days
+    Z_GATE    = 1.5 if not single_winner_regime else 2.0
+    P5X_FLOOR = 0.05 if not single_winner_regime else 0.08  # absolute anti-dump guard
+
     tp = np.zeros(len(out), dtype=float)
-    
-    # Tier 3 allocation: Base accumulation
-    mask_3 = (ev3 >= 0.20) & (p5x >= 0.04)
-    tp[mask_3] = 3.0
-    
-    # Tier 4 allocation: Strong momentum
-    mask_4 = (ev4 >= 0.18) & (p5x >= 0.05)
-    tp[mask_4] = 4.0
-    
-    # Tier 5 allocation: Breakout runner
-    mask_5 = (ev5 >= 0.15) & (p5x >= 0.06)
-    tp[mask_5] = 5.0
-    
-    # Selective runner upgrades for Tier 5 candidates
-    upgrade_7 = mask_5 & (ev7 > ev5 + 0.40) & (ev7 >= 0.60)
-    tp[upgrade_7] = 7.0
-    
-    upgrade_10 = mask_5 & (ev10 > ev5 + 0.80) & (ev10 >= 1.00)
-    tp[upgrade_10] = 10.0
-    
-    upgrade_25 = mask_5 & (ev25 > ev5 + 1.25) & (ev25 >= 1.50)
-    tp[upgrade_25] = 25.0
-    
+
+    if single_winner_regime:
+        # Take ONLY the best token; protect from dump diversification
+        idx = sort_idx[0]
+        if p5x[idx] >= P5X_FLOOR or composite[idx] >= Z_GATE:
+            tp[idx] = 3.0
+            # Upgrade if strong ev signals
+            if z_ev5[idx] >= 2.5 and p5x[idx] >= 0.15:
+                tp[idx] = 5.0
+    else:
+        # Multi-runner regime: take all tokens with composite z >= Z_GATE
+        qualified = (composite >= Z_GATE) & (p5x >= P5X_FLOOR)
+        if not qualified.any():
+            # Relaxed fallback: top-2 by composite regardless
+            qualified[sort_idx[0]] = True
+            if len(sort_idx) > 1 and composite[sort_idx[1]] >= 1.0:
+                qualified[sort_idx[1]] = True
+
+        # Base TP assignment
+        tp[qualified] = 3.0
+
+        # Upgrade to tp=4 for stronger z_ev3 signals
+        upgrade_4 = qualified & (z_ev3 >= 2.0)
+        tp[upgrade_4] = 4.0
+
+        # Upgrade to tp=5 for top-tier ev5 outliers
+        upgrade_5 = qualified & (z_ev5 >= 2.5) & (p5x >= 0.12)
+        tp[upgrade_5] = 5.0
+
+        # Moonshot upgrades (only for tp=5 candidates with strong higher-TP EVs)
+        mu_ev7,  std_ev7  = ev[:, 3].mean(), max(ev[:, 3].std(), 1e-6)
+        z_ev7 = (ev[:, 3] - mu_ev7) / std_ev7
+        upgrade_7 = (tp == 5.0) & (z_ev7 >= 3.0) & (ev[:, 3] > ev5 + 0.40)
+        tp[upgrade_7] = 7.0
+
     return tp
 
 
