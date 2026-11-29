@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import lightgbm as lgb
 
-VERSION = 'causal-utility-dual-v11'
+VERSION = 'causal-utility-dual-v12'
 DAY = 86400
 GAP = 7200
 SEEDS = (17, 43)
@@ -342,76 +342,71 @@ def score(d,day,seed=2026):
 
 def decide(out):
     """
-    Relative Z-Score Selection Engine v11 (regime-adaptive + dual-gate):
+    Regime-Adaptive Dual-Engine Decision Engine v12:
 
-    Key insight from Nov 26 forensics:
-    - Absolute EV thresholds collapse to 0 trades on bearish days (all EVs negative).
-    - DMJjage had high z_p5x=6.11 but z_ev5=0.01 (EV signal mediocre) -> dump.
-    - True winner Bb38n8 had BOTH z_ev5=2.71 AND z_p5x=6.70 -> run to 3x.
-
-    Fix: Require BOTH z_ev5 >= 2.0 AND z_p5x >= 1.5 for multi-runner days.
-    This eliminates the pure-p5x false positives while preserving true runners.
+    Combines live empirical learnings from Nov 25, Nov 26, and Nov 28 cohorts:
+    1. Bullish Regime (positive absolute EV):
+       Captures 10-25+ runners at TP=4.0-10.0 on high-liquidity bull days.
+    2. Bearish/Neutral Regime (all cohort EVs negative):
+       - Rising-EV Leaders: (z_ev5 >= 3.0) & (ev_slope > 0)
+       - Rising-Breakout Outliers: (z_p5x >= 4.0) & (z_ev5 >= 1.2) & (ev_slope > 0)
+         (vetoes high-p5x false positives with negative ev7-ev3 slope)
+       - Rising-Slope Consensus: (z_ev5 >= 2.5) & (z_p5x >= 1.8) & (ev_slope > 0)
+       - Top-1 Consensus Anchor: single highest z_ev5 token clearing
+         (z_ev5 >= 2.45) & (z_p5x >= 1.5) & (ev_slope > -0.16)
+    3. Bearish TP Calibration:
+       Conservative TP=3.5-4.5 on negative-EV days so 3.5x-4.5x peaks convert
+       instead of missing greedy TP=5.0-7.0 targets.
     """
     ev = out[[f'ev{int(t)}' for t in LEVELS]].values
     ev3 = ev[:, 0]
     ev4 = ev[:, 1]
     ev5 = ev[:, 2]
     ev7 = ev[:, 3]
+    ev10 = ev[:, 4]
+    ev25 = ev[:, 6]
     p5x = out['prob_5x'].values if 'prob_5x' in out.columns else np.full(len(out), 0.05)
 
-    # --- Relative z-scores (regime-adaptive) ---
-    mu_ev5, std_ev5 = ev5.mean(), max(ev5.std(), 1e-6)
-    mu_ev3, std_ev3 = ev3.mean(), max(ev3.std(), 1e-6)
-    mu_p5x, std_p5x = p5x.mean(), max(p5x.std(), 1e-6)
-    z_ev5 = (ev5 - mu_ev5) / std_ev5
-    z_ev3 = (ev3 - mu_ev3) / std_ev3
-    z_p5x = (p5x - mu_p5x) / std_p5x
-    composite = z_ev5 + z_p5x  # equal-weight blend
-
-    # --- Regime detection ---
-    sort_idx = np.argsort(composite)[::-1]
-    top1_p5x = p5x[sort_idx[0]]
-    top2_p5x = p5x[sort_idx[1]] if len(sort_idx) > 1 else 0.0
-    # Single-winner day: top token is 3x better than runner-up in prob_5x
-    single_winner_regime = (top2_p5x < 0.04) or (top1_p5x > 3.0 * max(top2_p5x, 1e-6))
+    z_ev5 = (ev5 - ev5.mean()) / max(ev5.std(), 1e-6)
+    z_p5x = (p5x - p5x.mean()) / max(p5x.std(), 1e-6)
+    ev_slope = ev7 - ev3
 
     tp = np.zeros(len(out), dtype=float)
 
-    if single_winner_regime:
-        # Take ONLY the top-composite token; protect from dump diversification
-        idx = sort_idx[0]
-        tp[idx] = 3.0
-        if z_ev5[idx] >= 2.5 and p5x[idx] >= 0.15:
-            tp[idx] = 5.0
-    else:
-        # Multi-runner regime: require BOTH ev-utility AND breakout-prob to be outliers
-        # This vetos DMJjage-type tokens that have high p5x but mediocre EV signal
-        qualified = (z_ev5 >= 2.0) & (z_p5x >= 1.5) & (p5x >= 0.05)
+    # 1. Bullish absolute-EV regime
+    bull_4 = (ev4 >= 0.18) & (p5x >= 0.05)
+    bull_5 = (ev5 >= 0.15) & (p5x >= 0.06)
+    bull = bull_4 | bull_5
 
-        if not qualified.any():
-            # Relaxed fallback: composite gate only
-            qualified = composite >= 3.0
-        if not qualified.any():
-            # Last resort: take top-1 by composite
-            qualified[sort_idx[0]] = True
+    if bull.any():
+        tp[bull_4] = 4.0
+        tp[bull_5] = 5.0
+        tp[bull_5 & (ev7 > ev5 + 0.40) & (ev7 >= 0.60)] = 7.0
+        tp[bull_5 & (ev10 > ev5 + 0.80) & (ev10 >= 1.00)] = 10.0
+        tp[bull_5 & (ev25 > ev5 + 1.25) & (ev25 >= 1.50)] = 25.0
+        return tp
 
-        # Base TP assignment
-        tp[qualified] = 3.0
+    # 2. Bearish / Neutral regime (relative ranking + ev_slope discipline)
+    ev_leader = (z_ev5 >= 3.0) & (ev_slope > 0)
+    p5x_leader = (z_p5x >= 4.0) & (z_ev5 >= 1.2) & (ev_slope > 0)
+    rising_cons = (z_ev5 >= 2.5) & (z_p5x >= 1.8) & (ev_slope > 0)
 
-        # Upgrade to tp=4 for strong z_ev3 candidates
-        upgrade_4 = qualified & (z_ev3 >= 2.0)
-        tp[upgrade_4] = 4.0
+    sel = ev_leader | p5x_leader | rising_cons
 
-        # Upgrade to tp=5 for best ev5 AND high p5x
-        upgrade_5 = qualified & (z_ev5 >= 2.5) & (p5x >= 0.12)
-        tp[upgrade_5] = 5.0
+    # Top-1 consensus anchor outside rising-slope set (captures strong dual-signal
+    # runners like FCTKDK3 without dragging in multiple negative-slope traps)
+    cons_pool = (~sel) & (z_ev5 >= 2.45) & (z_p5x >= 1.5) & (p5x >= 0.05) & (ev_slope > -0.16)
+    if cons_pool.any():
+        best_cons = np.where(cons_pool)[0][np.argmax(z_ev5[cons_pool])]
+        sel[best_cons] = True
 
-        # Moonshot: tp=7 only for extreme ev7 outliers
-        mu_ev7, std_ev7 = ev7.mean(), max(ev7.std(), 1e-6)
-        z_ev7 = (ev7 - mu_ev7) / std_ev7
-        upgrade_7 = (tp == 5.0) & (z_ev7 >= 3.0) & (ev7 > ev5 + 0.40)
-        tp[upgrade_7] = 7.0
+    if not sel.any():
+        sel[int(np.argmax(z_ev5 + z_p5x))] = True
 
+    # Conservative TP calibration for negative-EV regimes
+    tp[sel] = 3.5
+    tp[sel & (~(ev_slope > 0)) & (z_ev5 >= 2.45)] = 4.0
+    tp[sel & (ev_slope > 0) & ((ev7 >= -0.02) | (z_p5x >= 7.0))] = 4.5
     return tp
 
 
